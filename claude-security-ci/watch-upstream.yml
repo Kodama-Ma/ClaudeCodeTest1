@@ -1,0 +1,91 @@
+# 下書き（未実行・要検証）— ユリア 2026-12-05
+# 公式 Claude Security プラグインの更新を週1回確かめ、変わっていたら「固定コミットを上げる PR」を開く。
+# PR 本文には、こちらの自前ワークフローが真似している箇所の差分を載せる。
+name: Watch Claude Security upstream
+
+on:
+  schedule:
+    - cron: "17 0 * * 1"   # 月曜 09:17 JST
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Compare the pinned commit with upstream
+        id: cmp
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pinned="$(tr -d '[:space:]' < .github/claude-security/UPSTREAM)"
+          latest="$(gh api 'repos/anthropics/claude-plugins-official/commits?path=plugins/claude-security&per_page=1' --jq '.[0].sha')"
+          echo "pinned=$pinned latest=$latest"
+          if [ "$pinned" = "$latest" ]; then echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          # 自前ワークフローが「同じ質」を保つために揃えている箇所だけ、差分を取る
+          watched=(
+            plugins/claude-security/.claude-plugin/plugin.json
+            plugins/claude-security/action.yml
+            plugins/claude-security/CI.md
+            plugins/claude-security/skills/ci-review/SKILL.md
+            plugins/claude-security/skills/claude-security/jobs/scan-changes.md
+            plugins/claude-security/scripts/cli.py
+            plugins/claude-security/scripts/lib/live/session.py
+            plugins/claude-security/scripts/lib/verdict.py
+            plugins/claude-security/scripts/lib/finding.py
+            plugins/claude-security/scripts/lib/report.py
+          )
+          git clone --filter=blob:none --no-checkout https://github.com/anthropics/claude-plugins-official "$RUNNER_TEMP/up"
+          {
+            echo "公式 Claude Security プラグインが更新されました。"
+            echo
+            echo "- 固定中: \`$pinned\`"
+            echo "- 最新: \`$latest\`"
+            echo "- 版: $(git -C "$RUNNER_TEMP/up" show "$pinned:plugins/claude-security/.claude-plugin/plugin.json" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("version"))') → $(git -C "$RUNNER_TEMP/up" show "$latest:plugins/claude-security/.claude-plugin/plugin.json" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("version"))')"
+            echo
+            echo "## 確認すること"
+            echo "- [ ] action.yml の既定値（model / scan_effort / change_scan_effort / scan_agents / enableWorkflows）が自前ワークフローと揃っているか"
+            echo "- [ ] ci-review の手順が、まだ scan-changes レシピを使っているか"
+            echo "- [ ] verdict.py の fail 条件、finding.py の JSONL 項目名が gate.py と合っているか"
+            echo "- [ ] CLI のオプション名が変わっていないか"
+            echo "- [ ] この PR で自前スキャンが通るか（下の注意を参照）"
+            echo
+            echo "## 見張っている箇所の差分"
+            for f in "${watched[@]}"; do
+              d="$(git -C "$RUNNER_TEMP/up" diff --stat "$pinned" "$latest" -- "$f")"
+              [ -n "$d" ] && echo "- \`${f#plugins/claude-security/}\`: $(echo "$d" | tail -1)"
+            done
+            echo
+            echo "<details><summary>差分（見張っている箇所のみ）</summary>"
+            echo
+            echo '```diff'
+            git -C "$RUNNER_TEMP/up" diff "$pinned" "$latest" -- "${watched[@]}" | head -c 50000
+            echo '```'
+            echo "</details>"
+          } > "$RUNNER_TEMP/body.md"
+
+      - name: Open a pull request that moves the pin
+        if: steps.cmp.outputs.changed == 'true'
+        env:
+          # GITHUB_TOKEN で作った PR では他のワークフローが動かない。
+          # 自前スキャンをこの PR でも走らせたいなら、GitHub App のトークンに差し替える。
+          GH_TOKEN: ${{ github.token }}
+          LATEST: ${{ steps.cmp.outputs.latest }}
+        run: |
+          branch="claude-security-upstream-${LATEST:0:12}"
+          if gh pr list --head "$branch" --state open --json number --jq 'length' | grep -qv '^0$'; then
+            echo "PR already open"; exit 0
+          fi
+          git switch -c "$branch"
+          echo "$LATEST" > .github/claude-security/UPSTREAM
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -am "chore(claude-security): pin upstream plugin to ${LATEST:0:12}"
+          git push origin "$branch"
+          gh pr create --title "Claude Security プラグインの更新 (${LATEST:0:12})" --body-file "$RUNNER_TEMP/body.md"

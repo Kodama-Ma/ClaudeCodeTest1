@@ -1,0 +1,98 @@
+# 下書き（未実行・要検証）— ユリア 2026-12-05
+# 公式 Action の代わりに、プラグイン同梱の CLI（claude -p で動く）を API キー付きで実行する。
+# 月次 API クレジットが効くのは「自分で API キー付きの claude -p を動かす」場合（support 17154008）。
+# 信頼できる人だけが push するリポジトリ専用。fork からの PR では動かさない。
+name: Claude Security (CLI, credits)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  security-events: write   # SARIF を code scanning に上げる
+  actions: read
+
+concurrency:
+  group: claude-security-cli-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    # fork からの PR とドラフトは対象外（公式 Action と同じ方針）
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository
+      && !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Claude Code and the pinned plugin
+        run: |
+          curl -fsSL https://claude.ai/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          # プラグインは UPSTREAM に書いたコミットに固定する。更新は watch-upstream.yml が PR で知らせる。
+          # CLI はインストールされていなければ --plugin-dir で自分のフォルダを読み込む（scripts/lib/live/session.py）
+          sha="$(tr -d '[:space:]' < .github/claude-security/UPSTREAM)"
+          git clone --filter=blob:none --no-checkout https://github.com/anthropics/claude-plugins-official "$RUNNER_TEMP/upstream"
+          git -C "$RUNNER_TEMP/upstream" sparse-checkout set plugins/claude-security
+          git -C "$RUNNER_TEMP/upstream" checkout --quiet "$sha"
+          echo "PLUGIN_DIR=$RUNNER_TEMP/upstream/plugins/claude-security" >> "$GITHUB_ENV"
+          # Workflow ツールを確実に有効化（Action は enableWorkflows: true を強制）。既存設定はマージ
+          mkdir -p "$HOME/.claude"
+          python3 -I - "$HOME/.claude/settings.json" <<'PY'
+          import json, sys, pathlib
+          p = pathlib.Path(sys.argv[1])
+          d = json.loads(p.read_text()) if p.exists() and p.read_text().strip() else {}
+          d["enableWorkflows"] = True
+          p.write_text(json.dumps(d, indent=2))
+          PY
+
+      - name: Scan the pull request's changes
+        env:
+          # リンク済み Console 組織の、このジョブ専用ワークスペースのキー（月額上限を設定しておく）
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          plugin="$PLUGIN_DIR"
+          # fetch-depth: 0 で全ブランチの履歴は取れている。persist-credentials: false の後に
+          # git fetch すると private リポで認証できずに落ちるので、ここでは fetch しない（サラ指摘2）
+          base="$(git merge-base "origin/$BASE_REF" HEAD)"
+          # 公式 Action の既定値に揃える: model fable / effort medium / change-scan-effort low
+          "$plugin/claude-security" . \
+            --provider anthropic \
+            --changes --base "$base" \
+            --model fable --effort medium --change-scan-effort low \
+            --output "$RUNNER_TEMP/cs" \
+            --yes --sudo
+
+      - name: Upload SARIF to code scanning
+        if: ${{ !cancelled() }}
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: ${{ runner.temp }}/cs
+        continue-on-error: true
+
+      - name: Keep the report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: claude-security-report
+          path: ${{ runner.temp }}/cs
+          retention-days: 14
+
+      - name: Merge gate (HIGH or worse fails)
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        # PR の中で書き換えられた gate.py を使わないよう、base ブランチの版を読む（サラ指摘1）。
+        # ただし pull_request イベントではワークフロー自体も PR 側の版で動くので、
+        # 「push できる人を信頼する」前提は公式 Action と同じく残る（CI.md にも明記）。
+        run: |
+          git show "origin/$BASE_REF:.github/claude-security/gate.py" > "$RUNNER_TEMP/gate.py"
+          python3 -I "$RUNNER_TEMP/gate.py" "$RUNNER_TEMP/cs" --fail-on high
